@@ -26,6 +26,12 @@
 // name and zone, never with a value; values leave the house only for the
 // selected pairs it describes — never another equipment's, never the bridge's.
 //
+// Guest heating (spec 003 of sowel-plugin-guestflow): the same boundary for the
+// bedrooms' heating. A heating belongs to `heater-cap`, and one recipe cannot
+// command another: the owner entrusts « Thermostat voyageur » devices (a shared
+// blackboard the plugin publishes), on which this recipe writes the guest's
+// wish — only after the checks of `heatingRefusalOf` — and `heater-cap` heats.
+//
 // Every figure sent is one Sowel already holds (gF rule 25): current values,
 // the day's min/max Sowel tracks, and hourly buckets read from Sowel's own
 // history when the core offers it. Nothing is computed here. And only what
@@ -195,6 +201,15 @@ export const SENSOR_TYPES = ["sensor", "thermostat", "weather", "energy_meter", 
 /** The aliases whose hourly value makes a 24-bar series (Sowel's aggregators; Netatmo's native one). */
 export const HOURLY_ALIASES = ["rain_1h", "sum_rain_1", "energy_hour"] as const;
 
+/** What a « Thermostat voyageur » shows guestFlow (its `propertyId` stays in the house). */
+export const THERMOSTAT_ALIASES = ["guestMode", "guestSetpoint", "preheated", "heating", "target", "cut", "ownerMode"] as const;
+export const SETPOINT_MIN = 17;
+export const SETPOINT_MAX = 22;
+/** The room temperature's alias, and the hourly means guestFlow draws its curve from. */
+export const TEMPERATURE_ALIAS = "temperature";
+export const TEMPERATURE_BUCKETS = 10;
+const ORDER_GUEST = "guest_order";
+
 export const READINGS_EVERY_MS = 60_000;
 /** An unchanged value is resent this long after the last send, so guestFlow knows Sowel still reports it. */
 export const READING_REFRESH_MS = 60 * 60_000;
@@ -213,7 +228,15 @@ const ALIAS_RE = /^[A-Za-z0-9_.-]{1,60}$/;
 const MAX_EQUIPMENTS = 500;
 const MAX_READINGS_PER_EQUIPMENT = 40;
 
-export type Reason = "not_a_light" | "not_entrusted" | "too_old" | "rate_limited" | "order_failed" | "invalid_command";
+export type Reason =
+  | "not_a_light"
+  | "not_a_thermostat"
+  | "not_heating_season"
+  | "not_entrusted"
+  | "too_old"
+  | "rate_limited"
+  | "order_failed"
+  | "invalid_command";
 
 // ------------------------------------------------------------
 // Pure helpers
@@ -227,6 +250,15 @@ export function isLight(eq: EquipmentDetails | undefined | null): boolean {
   return (
     (eq.dataBindings ?? []).some((b) => b.category === "light_state") ||
     (eq.orderBindings ?? []).some((o) => o.category === "light_toggle")
+  );
+}
+
+/** A « Thermostat voyageur »: the plugin's device, recognised by its `guestMode` data and its `guest_order` order. */
+export function isThermostat(eq: EquipmentDetails | undefined | null): boolean {
+  if (!eq) return false;
+  return (
+    (eq.dataBindings ?? []).some((b) => b.alias === "guestMode") &&
+    (eq.orderBindings ?? []).some((o) => o.alias === ORDER_GUEST)
   );
 }
 
@@ -256,14 +288,19 @@ export interface CatalogEntry {
   zonePath: string;
   type: string;
   guestSwitchable?: boolean;
+  guestHeatable?: boolean;
   readings: { alias: string; category: string; unit: string | null }[];
 }
 
-function readingsOf(eq: EquipmentDetails): CatalogEntry["readings"] {
+const NONE: ReadonlySet<string> = new Set();
+
+function readingsOf(eq: EquipmentDetails, heaters: ReadonlySet<string> = NONE): CatalogEntry["readings"] {
   const out: CatalogEntry["readings"] = [];
   const seen = new Set<string>();
+  const only = heaters.has(eq.id) ? (THERMOSTAT_ALIASES as readonly string[]) : null;
   for (const b of [...(eq.dataBindings ?? []), ...(eq.computedData ?? [])]) {
     if (!ALIAS_RE.test(b.alias) || seen.has(b.alias)) continue;
+    if (only && !only.includes(b.alias)) continue;
     seen.add(b.alias);
     const unit = typeof b.unit === "string" && b.unit.length <= 16 ? b.unit : null;
     out.push({ alias: b.alias, category: (b.category || "generic").slice(0, 60), unit });
@@ -283,11 +320,13 @@ export function buildCatalog(
   exclude: string | undefined,
   /** « Capteurs partagés »: with the whitelisted lights, the only equipments ever described. */
   shared: ReadonlySet<string>,
+  /** « Chauffages confiés »: described as guest-heatable thermostats, with their seven readings only. */
+  heaters: ReadonlySet<string> = NONE,
 ): CatalogEntry[] {
   const entries: CatalogEntry[] = [];
   for (const e of ctx.equipmentManager.getAll()) {
     if (e.id === exclude || !ID_RE.test(e.id)) continue;
-    if (!shared.has(e.id) && !whitelist.has(e.id)) continue;
+    if (!shared.has(e.id) && !whitelist.has(e.id) && !heaters.has(e.id)) continue;
     const eq = ctx.equipmentManager.getByIdWithDetails(e.id);
     if (!eq || !isCatalogued(eq)) continue;
     const name = (eq.name ?? e.name ?? "").trim().slice(0, 120) || eq.id;
@@ -296,9 +335,10 @@ export function buildCatalog(
       name,
       zonePath: zonePathOf(ctx.zoneManager, eq.zoneId ?? e.zoneId),
       type: eq.type as string,
-      readings: readingsOf(eq),
+      readings: readingsOf(eq, heaters),
     };
     if (isLight(eq)) entry.guestSwitchable = whitelist.has(eq.id);
+    if (heaters.has(eq.id) && isThermostat(eq)) entry.guestHeatable = true;
     entries.push(entry);
   }
   entries.sort(
@@ -360,9 +400,10 @@ export function isReadable(
   alias: string,
   bridgeId: string | undefined,
   described: ReadonlySet<string>,
+  heaters: ReadonlySet<string> = NONE,
 ): eq is EquipmentDetails {
   if (!eq || eq.id === bridgeId || !described.has(eq.id) || !ID_RE.test(eq.id) || !isCatalogued(eq)) return false;
-  return readingsOf(eq).some((r) => r.alias === alias);
+  return readingsOf(eq, heaters).some((r) => r.alias === alias);
 }
 
 /** The selection's values, and nothing else. A pair outside the catalogue (`described`), or whose equipment is gone, is skipped. */
@@ -371,11 +412,12 @@ export function buildReadings(
   selection: Pair[],
   bridgeId: string | undefined,
   described: ReadonlySet<string>,
+  heaters: ReadonlySet<string> = NONE,
 ): Reading[] {
   const out: Reading[] = [];
   for (const p of selection.slice(0, MAX_SELECTION)) {
     const eq = ctx.equipmentManager.getByIdWithDetails(p.equipmentId);
-    if (!isReadable(eq, p.alias, bridgeId, described)) continue;
+    if (!isReadable(eq, p.alias, bridgeId, described, heaters)) continue;
     const cur = currentOf(eq, p.alias);
     if (!cur || !cur.lastUpdated || Number.isNaN(Date.parse(cur.lastUpdated)) || !isSendable(cur.value)) continue;
     out.push({ equipmentId: p.equipmentId, alias: p.alias, value: cur.value, unit: cur.unit, measuredAt: cur.lastUpdated });
@@ -388,6 +430,17 @@ export interface Bucket {
   value: number;
 }
 
+
+/**
+ * A room's last complete hourly means, as Sowel's history gives them: unlike the hourly cumuls these may be
+ * negative (a frosty room), and guestFlow draws ten of them.
+ */
+export function temperatureBucketsOf(points: { time: string; value: number }[]): Bucket[] {
+  return points
+    .filter((p) => typeof p.time === "string" && typeof p.value === "number" && Number.isFinite(p.value))
+    .map((p) => ({ time: p.time, value: p.value }))
+    .slice(-TEMPERATURE_BUCKETS);
+}
 
 export const pairKey = (p: Pair) => `${p.equipmentId}|${p.alias}`;
 
@@ -423,13 +476,25 @@ export function bucketsOf(points: { time: string; value: number }[]): Bucket[] {
     .slice(-MAX_BUCKETS);
 }
 
-export interface Command {
+interface CommandBase {
   id: number;
   propertyId: number;
   equipmentId: string;
-  value: "on" | "off";
   issuedAt: string;
 }
+
+export interface LightCommand extends CommandBase {
+  kind: "light";
+  value: "on" | "off";
+}
+
+/** The guest's wish as guestFlow sent it: not yet checked — `heatingRefusalOf` judges it. */
+export interface HeatingCommand extends CommandBase {
+  kind: "heating";
+  payload: { mode: unknown; setpoint: unknown };
+}
+
+export type Command = LightCommand | HeatingCommand;
 
 /** The command as the plugin published it; `id` alone when the rest is unusable. */
 export function parseCommand(value: unknown): { command: Command } | { id: number | null } {
@@ -444,20 +509,18 @@ export function parseCommand(value: unknown): { command: Command } | { id: numbe
     id === null ||
     !Number.isSafeInteger(raw.propertyId) ||
     typeof raw.equipmentId !== "string" ||
-    (raw.value !== "on" && raw.value !== "off") ||
     typeof raw.issuedAt !== "string"
   ) {
     return { id };
   }
-  return {
-    command: {
-      id,
-      propertyId: raw.propertyId as number,
-      equipmentId: raw.equipmentId,
-      value: raw.value,
-      issuedAt: raw.issuedAt,
-    },
-  };
+  const base = { id, propertyId: raw.propertyId as number, equipmentId: raw.equipmentId, issuedAt: raw.issuedAt };
+  if (raw.kind === "heating") {
+    const p = raw.payload && typeof raw.payload === "object" && !Array.isArray(raw.payload) ? (raw.payload as Record<string, unknown>) : {};
+    return { command: { ...base, kind: "heating", payload: { mode: p.mode, setpoint: p.setpoint } } };
+  }
+  // No kind: a plugin or a guestFlow of contract 1, whose commands are all lights.
+  if ((raw.kind !== undefined && raw.kind !== "light") || (raw.value !== "on" && raw.value !== "off")) return { id };
+  return { command: { ...base, kind: "light", value: raw.value } };
 }
 
 /** A request counter only ever counts up. The first reading is the starting point, never a command. */
@@ -472,7 +535,7 @@ export function isNewCommand(previous: number | null, incoming: unknown): boolea
  * through for this light; returns the refusal, or null.
  */
 export function refusalOf(
-  command: Command,
+  command: LightCommand,
   light: EquipmentDetails | undefined | null,
   whitelist: ReadonlySet<string>,
   history: number[],
@@ -486,6 +549,60 @@ export function refusalOf(
   if (!Number.isFinite(age) || age >= MAX_COMMAND_AGE_MS || age <= -MAX_COMMAND_AGE_MS) return "too_old";
   if (history.filter((t) => now - t < HOUR_MS).length >= MAX_COMMANDS_PER_HOUR) return "rate_limited";
   return null;
+}
+
+/** A valid wish: `comfort` or `frost`; a setpoint in [17, 22] by half degrees, required with `comfort`. */
+export function wishOf(payload: HeatingCommand["payload"]): { mode: "comfort" | "frost"; setpoint: number | null } | null {
+  const { mode, setpoint } = payload;
+  if (mode !== "comfort" && mode !== "frost") return null;
+  if (setpoint === undefined || setpoint === null) return mode === "comfort" ? null : { mode, setpoint: null };
+  if (typeof setpoint !== "number" || !Number.isFinite(setpoint)) return null;
+  if (setpoint < SETPOINT_MIN || setpoint > SETPOINT_MAX || !Number.isInteger(setpoint * 2)) return null;
+  return { mode, setpoint };
+}
+
+/**
+ * Spec 003 rule 3, in order. `opened`: an entrusted thermostat of the same lodging reads `preheated`
+ * (the lodging-wide opening of gF rule 1). Returns the refusal, or null.
+ */
+export function heatingRefusalOf(
+  command: HeatingCommand,
+  thermostat: EquipmentDetails | undefined | null,
+  heaters: ReadonlySet<string>,
+  opened: boolean,
+  history: number[],
+  now: number,
+): Reason | null {
+  if (!heaters.has(command.equipmentId)) return "not_entrusted";
+  if (!isThermostat(thermostat)) return "not_a_thermostat";
+  // A room of another lodging is not the one guestFlow's stay occupies.
+  if (propertyOf(thermostat) !== command.propertyId) return "not_entrusted";
+  if (!wishOf(command.payload)) return "invalid_command";
+  if (!opened) return "not_heating_season";
+  const age = now - Date.parse(command.issuedAt);
+  if (!Number.isFinite(age) || age >= MAX_COMMAND_AGE_MS || age <= -MAX_COMMAND_AGE_MS) return "too_old";
+  if (history.filter((t) => now - t < HOUR_MS).length >= MAX_COMMANDS_PER_HOUR) return "rate_limited";
+  return null;
+}
+
+/** The lodging a thermostat belongs to: its `propertyId` data, set by the plugin's setting. */
+export function propertyOf(eq: EquipmentDetails | undefined | null): number | null {
+  const v = (eq?.dataBindings ?? []).find((b) => b.alias === "propertyId")?.value;
+  return typeof v === "number" && Number.isSafeInteger(v) ? v : null;
+}
+
+/** Does any entrusted thermostat of this lodging read `preheated: true`? */
+export function isHeatingOpen(
+  ctx: Pick<RecipeContext, "equipmentManager">,
+  heaters: ReadonlySet<string>,
+  propertyId: number,
+): boolean {
+  for (const id of heaters) {
+    const eq = ctx.equipmentManager.getByIdWithDetails(id);
+    if (!isThermostat(eq) || propertyOf(eq) !== propertyId) continue;
+    if ((eq?.dataBindings ?? []).find((b) => b.alias === "preheated")?.value === true) return true;
+  }
+  return false;
 }
 
 /** The light's on/off order and the value for it: true/false on a boolean, the enum's own ON/OFF otherwise. */
@@ -547,7 +664,7 @@ export function recentOf(seen: Record<string, number>, now: number): Record<stri
 const FR = {
   name: "Domotique des voyageurs",
   description:
-    "Montre aux voyageurs les mesures de la maison et leur laisse allumer ou éteindre les lumières que vous leur confiez, par le plugin guestFlow. Une seule pour toute la maison.",
+    "Montre aux voyageurs les mesures de la maison et leur laisse allumer ou éteindre les lumières et régler le chauffage des chambres que vous leur confiez, par le plugin guestFlow. Une seule pour toute la maison.",
   slots: {
     zone: { name: "Zone", description: "La zone où ranger la tuile" },
     bridge: {
@@ -558,6 +675,11 @@ const FR = {
       name: "Capteurs partagés",
       description:
         "Les seuls équipements dont guestFlow peut connaître le nom et les mesures. Rien d'autre de la maison ne lui est décrit, quoi qu'il demande.",
+    },
+    heaters: {
+      name: "Chauffages confiés aux voyageurs",
+      description:
+        "Les seuls thermostats voyageur (appareils du plugin guestFlow, liés à un équipement « Capteur ») dont un voyageur peut régler la consigne depuis l'appli, une fois la maison préchauffée pour son séjour.",
     },
     lights: {
       name: "Lumières confiées aux voyageurs",
@@ -589,6 +711,16 @@ function buildSlots(): RecipeSlotDef[] {
       constraints: { equipmentType: [...SENSOR_TYPES], crossZone: true },
     },
     {
+      id: "heaters",
+      name: "Heating entrusted to guests",
+      description:
+        "The only « Guest thermostat » devices (the guestFlow plugin's, bound to a « Sensor » equipment) whose setpoint a guest may set from the app, once the house pre-heated for the stay.",
+      type: "equipment",
+      required: false,
+      list: true,
+      constraints: { equipmentType: "sensor", crossZone: true },
+    },
+    {
       id: "lights",
       name: "Lights entrusted to guests",
       description:
@@ -607,6 +739,7 @@ function idsOf(raw: unknown): Set<string> {
 }
 
 export const whitelistOf = (params: Record<string, unknown>): Set<string> => idsOf(params.lights);
+export const heatersOf = (params: Record<string, unknown>): Set<string> => idsOf(params.heaters);
 export const sharedOf = (params: Record<string, unknown>): Set<string> => idsOf(params.sensors);
 
 const hhmm = (ms: number): string =>
@@ -619,7 +752,7 @@ export function createRecipe(): RecipeDefinition {
     id: "guest-home",
     name: "Guest home automation",
     description:
-      "Shows guests the house's readings and lets them switch the lights you entrust to them, through the guestFlow plugin. One for the whole house.",
+      "Shows guests the house's readings and lets them switch the lights and set the bedroom heating you entrust to them, through the guestFlow plugin. One for the whole house.",
     slots: buildSlots(),
     tile: { icon: "Lightbulb" },
     i18n: { fr: FR },
@@ -647,6 +780,13 @@ export function createRecipe(): RecipeDefinition {
         if (!eq) throw new Error(`Shared sensor not found: ${id}`);
         if (!isCatalogued(eq)) throw new Error(`« ${eq.name ?? id} » cannot be shared: not a sensor, meter or weather station`);
       }
+      for (const id of heatersOf(params)) {
+        const eq = ctx.equipmentManager.getByIdWithDetails(id);
+        if (!eq) throw new Error(`Entrusted heating not found: ${id}`);
+        if (!isThermostat(eq) || !isCatalogued(eq)) {
+          throw new Error(`« ${eq.name ?? id} » is not a guest thermostat: only the guestFlow plugin's « Thermostat voyageur » devices can be entrusted`);
+        }
+      }
       for (const id of whitelistOf(params)) {
         const light = ctx.equipmentManager.getByIdWithDetails(id);
         if (!light) throw new Error(`Entrusted light not found: ${id}`);
@@ -658,7 +798,8 @@ export function createRecipe(): RecipeDefinition {
       const bridgeId = params.bridge as string;
       const whitelist = whitelistOf(params);
       const shared = sharedOf(params);
-      const described = new Set([...shared, ...whitelist]);
+      const heaters = heatersOf(params);
+      const described = new Set([...shared, ...whitelist, ...heaters]);
 
       let stopped = false;
       let lastCatalog = "";
@@ -687,7 +828,8 @@ export function createRecipe(): RecipeDefinition {
 
       const summary = (): void => {
         const n = whitelist.size;
-        const base = `${shared.size} capteur${shared.size > 1 ? "s" : ""} partagé${shared.size > 1 ? "s" : ""} · ${n} lumière${n > 1 ? "s" : ""} confiée${n > 1 ? "s" : ""}`;
+        const h = heaters.size;
+        const base = `${shared.size} capteur${shared.size > 1 ? "s" : ""} partagé${shared.size > 1 ? "s" : ""} · ${n} lumière${n > 1 ? "s" : ""} confiée${n > 1 ? "s" : ""}${h ? ` · ${h} chauffage${h > 1 ? "s" : ""} confié${h > 1 ? "s" : ""}` : ""}`;
         ctx.state.set(
           "summary",
           executed && lastAt ? `${base} · ${executed} commande${executed > 1 ? "s" : ""}, dernière à ${hhmm(lastAt)}` : base,
@@ -716,7 +858,7 @@ export function createRecipe(): RecipeDefinition {
       // the last one and resends it to guestFlow hourly by itself, with no order.
       const pushCatalog = async (): Promise<void> => {
         if (stopped) return;
-        const catalog = buildCatalog(ctx, whitelist, bridgeId, shared);
+        const catalog = buildCatalog(ctx, whitelist, bridgeId, shared, heaters);
         const text = JSON.stringify(catalog);
         if (text === lastCatalog) return;
         lastCatalog = text;
@@ -739,7 +881,7 @@ export function createRecipe(): RecipeDefinition {
         const selected = new Set(pairs.map(pairKey));
         // A pair no longer selected is forgotten: selected again, it is sent again.
         lastSent = new Map([...lastSent].filter(([k]) => selected.has(k)));
-        const changed = buildReadings(ctx, pairs, bridgeId, described).filter((r) => hasChanged(lastSent.get(pairKey(r)), r));
+        const changed = buildReadings(ctx, pairs, bridgeId, described, heaters).filter((r) => hasChanged(lastSent.get(pairKey(r)), r));
         if (!changed.length) return;
         if (!(await send(ORDER_READINGS, changed, "relevés"))) return;
         for (const r of changed) lastSent.set(pairKey(r), { value: r.value, measuredAt: r.measuredAt });
@@ -752,16 +894,18 @@ export function createRecipe(): RecipeDefinition {
         const current = round;
         let complete = true;
         for (const p of selection().slice(0, MAX_SELECTION)) {
-          if (!(HOURLY_ALIASES as readonly string[]).includes(p.alias)) continue;
+          // A room's temperature: only a shared sensor's, and only when guestFlow selected it (gF rule 19).
+          const isTemperature = p.alias === TEMPERATURE_ALIAS && shared.has(p.equipmentId);
+          if (!isTemperature && !(HOURLY_ALIASES as readonly string[]).includes(p.alias)) continue;
           if (current.done.has(pairKey(p))) continue;
           const eq = ctx.equipmentManager.getByIdWithDetails(p.equipmentId);
-          if (!isReadable(eq, p.alias, bridgeId, described)) continue;
+          if (!isReadable(eq, p.alias, bridgeId, described, heaters)) continue;
           let answer: Awaited<ReturnType<HistoryHelper["query"]>>;
           try {
             // The running hour is never asked for: the helper returns complete hours only, and
             // drops the first, cut one (`from` is rounded up to the next hour). "-25h" therefore
             // yields the 24 last complete hours; "-24h" would give 23.
-            answer = await history.query({ equipmentId: p.equipmentId, alias: historyAliasOf(eq, p.alias), from: "-25h", aggregation: "1h" });
+            answer = await history.query({ equipmentId: p.equipmentId, alias: historyAliasOf(eq, p.alias), from: isTemperature ? "-11h" : "-25h", aggregation: "1h" });
           } catch (err) {
             ctx.log(`historique de « ${eq.name ?? p.equipmentId} » non lu — ${errText(err)}`, "warn");
             return; // a rate refusal: what was read stays in `round`, the rest at the next tick
@@ -772,7 +916,7 @@ export function createRecipe(): RecipeDefinition {
             complete = false;
             continue;
           }
-          const buckets = bucketsOf(answer.points ?? []);
+          const buckets = (isTemperature ? temperatureBucketsOf : bucketsOf)(answer.points ?? []);
           if (buckets.length) current.out.push({ equipmentId: p.equipmentId, alias: p.alias, buckets });
           current.done.add(pairKey(p));
         }
@@ -794,6 +938,40 @@ export function createRecipe(): RecipeDefinition {
         await send(ORDER_RESULT, reason ? { id, ok: false, reason } : { id, ok: true }, `verdict de la commande ${id}`);
       };
 
+      const executeHeating = async (command: HeatingCommand, now: number): Promise<void> => {
+        const thermostat = ctx.equipmentManager.getByIdWithDetails(command.equipmentId);
+        const name = thermostat?.name ?? command.equipmentId;
+        rate = pruneTimes(rate, now);
+        const key = command.equipmentId;
+        const history = rate[key] ?? [];
+        const refusal = heatingRefusalOf(command, thermostat, heaters, isHeatingOpen(ctx, heaters, command.propertyId), history, now);
+        if (refusal) {
+          ctx.log(`commande ${command.id} refusée (${refusal}) pour le chauffage « ${name} »`, "warn");
+          await report(command.id, refusal);
+          return;
+        }
+        rate = { ...rate, [key]: [...history, now] };
+        ctx.state.set("rate", rate);
+        const wish = wishOf(command.payload) as NonNullable<ReturnType<typeof wishOf>>;
+        let failure: string | null = null;
+        try {
+          const res = await ctx.dispatchOrder(command.equipmentId, ORDER_GUEST, JSON.stringify(wish));
+          if (res && res.success === false) failure = res.error ?? "échec";
+        } catch (err) {
+          failure = errText(err);
+        }
+        if (failure) {
+          ctx.log(`commande ${command.id} en échec sur le chauffage « ${name} » — ${failure}`, "error");
+          await report(command.id, "order_failed");
+          return;
+        }
+        executed += 1;
+        lastAt = now;
+        ctx.log(`commande ${command.id} : chauffage « ${name} » réglé par un voyageur (${wish.mode === "frost" ? "hors-gel" : `${wish.setpoint} °C`})`);
+        summary();
+        await report(command.id, null);
+      };
+
       const execute = async (raw: unknown): Promise<void> => {
         if (stopped) return;
         const parsed = parseCommand(raw);
@@ -811,6 +989,10 @@ export function createRecipe(): RecipeDefinition {
         }
         seen = { ...seen, [String(command.id)]: now };
         ctx.state.set("seen", seen);
+        if (command.kind === "heating") {
+          await executeHeating(command, now);
+          return;
+        }
         const light = ctx.equipmentManager.getByIdWithDetails(command.equipmentId);
         // Per light: the lodging is chosen by guestFlow, so a limit on it bounds nothing.
         rate = pruneTimes(rate, now);
