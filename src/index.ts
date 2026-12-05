@@ -893,9 +893,18 @@ export function createRecipe(): RecipeDefinition {
         if (!round || round.hour !== hour) round = { hour, done: new Set(), out: [] };
         const current = round;
         let complete = true;
+        // A room's temperature series leaves the house only for a sensor in the zone of an entrusted thermostat.
+        const heatedZones = new Set<string>();
+        for (const id of heaters) {
+          const zone = ctx.equipmentManager.getByIdWithDetails(id)?.zoneId;
+          if (zone) heatedZones.add(zone);
+        }
         for (const p of selection().slice(0, MAX_SELECTION)) {
           // A room's temperature: only a shared sensor's, and only when guestFlow selected it (gF rule 19).
-          const isTemperature = p.alias === TEMPERATURE_ALIAS && shared.has(p.equipmentId);
+          const isTemperature =
+            p.alias === TEMPERATURE_ALIAS &&
+            shared.has(p.equipmentId) &&
+            heatedZones.has(ctx.equipmentManager.getByIdWithDetails(p.equipmentId)?.zoneId ?? "");
           if (!isTemperature && !(HOURLY_ALIASES as readonly string[]).includes(p.alias)) continue;
           if (current.done.has(pairKey(p))) continue;
           const eq = ctx.equipmentManager.getByIdWithDetails(p.equipmentId);

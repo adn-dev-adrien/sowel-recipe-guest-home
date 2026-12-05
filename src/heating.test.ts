@@ -250,6 +250,21 @@ describe("heating commands", () => {
     expect(heatingRefusalOf(command.command, cave, new Set(["eq-cave"]), true, [], Date.now())).toBe("not_a_thermostat");
   });
 
+  it("refuses in the order of rule 3: not_entrusted, not_a_thermostat, property, invalid_command, season", () => {
+    const { eqs } = makeCtx();
+    const find = (id: string) => eqs.find((e) => e.id === id)!;
+    const bad = { command: { ...heat(1, "eq-grenier", { mode: "hot" }, 5_000, 1) } } as { command: HeatingCommand };
+    const all = new Set(["eq-grenier", "eq-cave"]);
+    // property 2 thermostat, command of property 1, bad wish, closed lodging: the property is said first.
+    expect(heatingRefusalOf(bad.command, find("eq-grenier"), all, false, [], Date.now())).toBe("not_entrusted");
+    // same property, bad wish, closed lodging: the wish is said before the season.
+    const ok = { ...bad.command, propertyId: 2 };
+    expect(heatingRefusalOf(ok, find("eq-grenier"), all, false, [], Date.now())).toBe("invalid_command");
+    expect(heatingRefusalOf({ ...ok, payload: { mode: "frost" } }, find("eq-grenier"), all, false, [], Date.now())).toBe("not_heating_season");
+    // not a thermostat is said before the property.
+    expect(heatingRefusalOf({ ...ok, equipmentId: "eq-cave" }, find("eq-cave"), all, true, [], Date.now())).toBe("not_a_thermostat");
+  });
+
   it("refuses an invalid wish (invalid_command), before the season", async () => {
     const bad = [
       { mode: "hot", setpoint: 20 },
@@ -364,6 +379,39 @@ describe("temperature series", () => {
     expect(sent[0]).toMatchObject({ equipmentId: "eq-temp", alias: "temperature" });
     expect(sent[0].buckets).toEqual(points.slice(-10));
     expect(sent[0].buckets.some((b) => b.value < 0)).toBe(true);
+    handle.stop();
+  });
+
+  it("sends no series for a selected shared sensor outside the zone of every entrusted thermostat", async () => {
+    vi.useFakeTimers({ now: Date.parse("2026-12-05T10:00:30Z") });
+    const calls: { equipmentId: string }[] = [];
+    const history: HistoryHelper = {
+      query: async (q) => {
+        calls.push(q);
+        return { ok: true, points };
+      },
+    };
+    const { ctx, eqs, setBridge, toBridge } = makeCtx({ history });
+    eqs.push({
+      id: "eq-dehors",
+      name: "Sonde extérieure",
+      type: "sensor",
+      zoneId: "root",
+      dataBindings: [{ alias: "temperature", category: "temperature", unit: "°C", value: 3, lastUpdated: ISO(NOW) }],
+      orderBindings: [],
+    });
+    const handle = createRecipe().createInstance({ ...PARAMS, sensors: ["eq-temp", "eq-dehors"] }, ctx);
+    setBridge(
+      "home_selection",
+      JSON.stringify([
+        { equipmentId: "eq-dehors", alias: "temperature" },
+        { equipmentId: "eq-temp", alias: "temperature" },
+      ]),
+    );
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(calls.map((c) => c.equipmentId)).toEqual(["eq-temp"]);
+    const [sent] = toBridge("home_series") as { equipmentId: string }[][];
+    expect(sent.map((x) => x.equipmentId)).toEqual(["eq-temp"]);
     handle.stop();
   });
 
