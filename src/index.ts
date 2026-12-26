@@ -193,11 +193,14 @@ export const CATALOG_TYPES = [
   "weather",
   "energy_meter",
   "main_energy_meter",
+  "ev_charger",
   ...LIGHT_TYPES,
   "switch",
 ] as const;
 /** What « Capteurs partagés » offers: every catalogued type but the lights. */
-export const SENSOR_TYPES = ["sensor", "thermostat", "weather", "energy_meter", "main_energy_meter"] as const;
+export const SENSOR_TYPES = ["sensor", "thermostat", "weather", "energy_meter", "main_energy_meter", "ev_charger"] as const;
+/** What a shared EV charger shows guestFlow: its meter, its power and the plug. Its orders and settings stay in the house. */
+export const EV_CHARGER_ALIASES = ["energy", "power", "vehicle"] as const;
 /** The aliases whose hourly value makes a 24-bar series (Sowel's aggregators; Netatmo's native one). */
 export const HOURLY_ALIASES = ["rain_1h", "sum_rain_1", "energy_hour"] as const;
 
@@ -297,7 +300,11 @@ const NONE: ReadonlySet<string> = new Set();
 function readingsOf(eq: EquipmentDetails, heaters: ReadonlySet<string> = NONE): CatalogEntry["readings"] {
   const out: CatalogEntry["readings"] = [];
   const seen = new Set<string>();
-  const only = heaters.has(eq.id) ? (THERMOSTAT_ALIASES as readonly string[]) : null;
+  const only: readonly string[] | null = heaters.has(eq.id)
+    ? THERMOSTAT_ALIASES
+    : eq.type === "ev_charger"
+      ? EV_CHARGER_ALIASES
+      : null;
   for (const b of [...(eq.dataBindings ?? []), ...(eq.computedData ?? [])]) {
     if (!ALIAS_RE.test(b.alias) || seen.has(b.alias)) continue;
     if (only && !only.includes(b.alias)) continue;
