@@ -24,7 +24,8 @@ Le compte se fait par lumière et non par logement, car c'est guestFlow qui nomm
 ## Trois réglages, trois frontières
 
 **« Capteurs partagés »** (depuis la 0.2.0) — les seuls capteurs, thermostats, stations météo et
-compteurs d'énergie dont guestFlow peut connaître le nom, la zone et les mesures. C'est la frontière
+compteurs d'énergie dont guestFlow peut connaître le nom, la zone et les mesures, ainsi que les
+prises et bornes de recharge (index d'énergie, puissance et état du véhicule seulement). C'est la frontière
 de lecture : un équipement non coché n'est jamais décrit, donc jamais demandé, jamais envoyé, quoi
 que guestFlow demande. Laissé vide, aucun capteur n'est décrit.
 
