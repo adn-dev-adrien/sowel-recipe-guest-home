@@ -199,8 +199,11 @@ export const CATALOG_TYPES = [
 ] as const;
 /** What « Capteurs partagés » offers: every catalogued type but the lights. */
 export const SENSOR_TYPES = ["sensor", "thermostat", "weather", "energy_meter", "main_energy_meter", "ev_charger"] as const;
-/** What a shared EV charger shows guestFlow: its meter, its power and the plug. Its orders and settings stay in the house. */
-export const EV_CHARGER_ALIASES = ["energy", "power", "vehicle"] as const;
+/**
+ * What a shared EV charger shows guestFlow: its meter, its power and the plug. Its orders and settings stay in the house.
+ * `energy_forward` is the cumulative counter of a metered charger, whose `energy` is a per-period figure: guestFlow bills from it.
+ */
+export const EV_CHARGER_ALIASES = ["energy", "energy_forward", "power", "vehicle"] as const;
 /** The aliases whose hourly value makes a 24-bar series (Sowel's aggregators; Netatmo's native one). */
 export const HOURLY_ALIASES = ["rain_1h", "sum_rain_1", "energy_hour"] as const;
 

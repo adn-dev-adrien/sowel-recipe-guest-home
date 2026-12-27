@@ -90,6 +90,8 @@ function makeHouse() {
         { alias: "vehicle", category: "ev_vehicle_state", value: "charging", lastUpdated: ISO(NOW) },
         { alias: "power", category: "power", unit: "W", value: 7200, lastUpdated: ISO(NOW) },
         { alias: "energy", category: "energy", unit: "kWh", value: 12480.3, lastUpdated: ISO(NOW) },
+        { alias: "energy_forward", category: "energy", unit: "Wh", value: 1315820, lastUpdated: ISO(NOW) },
+        { alias: "energy_reverse", category: "energy", unit: "Wh", value: 5270, lastUpdated: ISO(NOW) },
         { alias: "charge_current", category: "ev_charge_current", unit: "A", value: 32, lastUpdated: ISO(NOW) },
       ],
       orderBindings: [{ alias: "state", category: "toggle_power" }],
@@ -234,11 +236,11 @@ describe("validation", () => {
 });
 
 describe("the catalogue", () => {
-  it("describes a shared EV charger by its meter, its power and its plug only", () => {
+  it("describes a shared EV charger by its meter, its cumulative counter, its power and its plug only", () => {
     const { ctx } = makeCtx();
     const charger = buildCatalog(ctx, new Set(), BRIDGE, new Set(["eq-charger"])).find((e) => e.id === "eq-charger")!;
     expect(charger.type).toBe("ev_charger");
-    expect(charger.readings.map((r) => r.alias).sort()).toEqual(["energy", "power", "vehicle"]);
+    expect(charger.readings.map((r) => r.alias).sort()).toEqual(["energy", "energy_forward", "power", "vehicle"]);
     expect(charger).not.toHaveProperty("guestSwitchable");
   });
 

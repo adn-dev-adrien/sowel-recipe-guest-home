@@ -2,7 +2,7 @@
   "id": "guest-home",
   "type": "recipe",
   "name": "Guest home automation",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Shows guests the house's readings and lets them switch the lights and set the bedroom heating you entrust to them, through the guestFlow plugin. One for the whole house.",
   "icon": "Lightbulb",
   "repo": "adn-dev-adrien/sowel-recipe-guest-home",
